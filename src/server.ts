@@ -30,6 +30,7 @@ import {
   deletePortal,
   listPortals,
   loadPortal,
+  PortalConflictError,
   renamePortal,
   resetPortal,
   sendPortalMessage,
@@ -229,6 +230,9 @@ app.post("/portal/message", async (req, reply) => {
     const result = await sendPortalMessage(text, id);
     return result;
   } catch (err) {
+    if (err instanceof PortalConflictError) {
+      return reply.code(409).send({ error: err.message });
+    }
     await log({
       kind: "portal_error",
       convoId: id,
