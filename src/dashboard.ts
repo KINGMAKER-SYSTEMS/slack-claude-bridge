@@ -1082,6 +1082,7 @@ const state = {
   streamingTools: [],
   streaming: false,
 };
+let portalViewRevision = 0;
 
 function escHtml(s) {
   return String(s ?? "")
@@ -1285,6 +1286,7 @@ function showEmpty() {
 }
 
 async function openPortal(id) {
+  const revision = ++portalViewRevision;
   state.view = "portal";
   state.activeConvoId = id;
   state.activeThreadKey = null;
@@ -1301,6 +1303,7 @@ async function openPortal(id) {
   $("delete-btn").onclick = () => doDelete(id);
   try {
     const data = await api("/portal.json?id=" + encodeURIComponent(id));
+    if (revision !== portalViewRevision || state.activeConvoId !== id) return;
     state.currentMessages = data.messages || [];
     paneTitle.textContent = data.title || "untitled";
     paneSub.textContent = data.sessionId
@@ -1309,6 +1312,7 @@ async function openPortal(id) {
     renderChat();
     setTimeout(() => input.focus(), 50);
   } catch (e) {
+    if (revision !== portalViewRevision || state.activeConvoId !== id) return;
     chat.innerHTML = '<div class="empty-state"><h3>Could not load</h3><p>' + escHtml(e.message) + '</p></div>';
   }
   renderSidebar();
@@ -1434,34 +1438,45 @@ function attachToolCardHandlers() {
 
 // ---- Send loop ----
 async function doSend(text) {
-  if (!state.activeConvoId) return;
-  state.currentMessages.push({ role: "user", text, ts: Date.now() });
-  state.streaming = true;
-  state.streamingText = "";
-  state.streamingTools = [];
+  const convoId = state.activeConvoId;
+  if (!convoId || send.disabled) return;
+  const revision = portalViewRevision;
+  const ownsView = () => state.activeConvoId === convoId && portalViewRevision === revision;
+  const pending = { role: "user", text, ts: Date.now() };
+  state.currentMessages.push(pending);
   renderChat();
   send.disabled = true;
   try {
     const res = await fetch("/portal/message" + tokParam, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, id: state.activeConvoId }),
+      body: JSON.stringify({ text, id: convoId }),
     });
     if (!res.ok) {
-      const err = await res.text();
-      state.streaming = false;
-      state.currentMessages.push({
-        role: "assistant",
-        text: "_(error: " + err.slice(0, 200) + ")_",
-        ts: Date.now(),
-      });
+      const error = await res.json().catch(() => null);
+      if (!ownsView()) return;
+      const message = error?.error || "Could not send this message";
+      if (res.status === 409) {
+        const index = state.currentMessages.indexOf(pending);
+        if (index >= 0) state.currentMessages.splice(index, 1);
+        if (!input.value) input.value = text;
+        paneSub.textContent = message;
+      } else if (state.currentMessages.at(-1) === pending) {
+        state.streaming = false;
+        state.currentMessages.push({
+          role: "assistant",
+          text: "_(error: " + message.slice(0, 200) + ")_",
+          ts: Date.now(),
+        });
+      }
       renderChat();
       return;
     }
     const data = await res.json();
+    if (!ownsView()) return;
     // The 'done' event from SSE will land first if the connection is open and finalize state;
     // if SSE wasn't connected, fall back to the response payload.
-    if (state.streaming) {
+    if (state.currentMessages.at(-1) === pending) {
       state.streaming = false;
       state.currentMessages.push({
         role: "assistant",
@@ -1472,6 +1487,7 @@ async function doSend(text) {
       renderChat();
     }
   } catch (e) {
+    if (!ownsView()) return;
     state.streaming = false;
     state.currentMessages.push({
       role: "assistant",
@@ -1498,7 +1514,7 @@ input.addEventListener("keydown", (e) => {
 send.addEventListener("click", submit);
 function submit() {
   const t = input.value.trim();
-  if (!t) return;
+  if (!t || send.disabled) return;
   input.value = "";
   input.style.height = "auto";
   doSend(t);
@@ -1531,24 +1547,35 @@ async function promptRename(id) {
   });
 }
 
+async function requestPortalChange(path, id) {
+  try {
+    const res = await fetch(path + tokParam, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) return true;
+    const error = await res.json().catch(() => null);
+    if (state.activeConvoId === id) {
+      paneSub.textContent = error?.message || error?.error || "Could not update this conversation";
+    }
+  } catch {
+    if (state.activeConvoId === id) paneSub.textContent = "Could not reach the Portal";
+  }
+  return false;
+}
+
 async function doReset(id) {
-  if (!confirm("Reset this conversation? Messages stay, but a new agent session starts.")) return;
-  await fetch("/portal/reset" + tokParam, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id }),
-  });
+  if (!confirm("Reset this conversation and clear its messages?")) return;
+  if (!await requestPortalChange("/portal/reset", id)) return;
+  if (state.activeConvoId === id) await openPortal(id);
   await loadAll();
-  await openPortal(id);
 }
 
 async function doDelete(id) {
   if (!confirm("Delete this conversation forever?")) return;
-  await fetch("/portal/delete" + tokParam, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id }),
-  });
+  if (!await requestPortalChange("/portal/delete", id)) return;
+  if (state.activeConvoId === id) showEmpty();
   await loadAll();
-  showEmpty();
 }
 
 $("new-convo").addEventListener("click", async () => {
@@ -1585,6 +1612,10 @@ function handleEvent(evt) {
     }
   }
   if (!state.activeConvoId || evt.convoId !== state.activeConvoId) return;
+  if (evt.kind === "portal_reset") {
+    void openPortal(evt.convoId);
+    return;
+  }
   if (evt.kind === "portal_assistant_start") {
     state.streaming = true;
     state.streamingText = "";

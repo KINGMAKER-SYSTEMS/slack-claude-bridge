@@ -1,11 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { runAgentTurn } from "./agent.js";
 import { log } from "./log.js";
 import { bus } from "./events.js";
 
-const PORTAL_DIR = process.env.PORTAL_DIR || "./data/portal";
+const PORTAL_DIR = path.resolve(process.env.PORTAL_DIR || "./data/portal");
 const DEFAULT_CONVO_ID = "main";
+const portalUpdates = new Map<string, Promise<unknown>>();
+const portalTurns = new Map<string, { file: string; controller: AbortController }>();
+
+export class PortalConflictError extends Error {
+  readonly statusCode = 409;
+}
 
 export type PortalToolUse = {
   name: string;
@@ -51,71 +58,128 @@ function defaultTitleFor(id: string) {
   return id === DEFAULT_CONVO_ID ? "main" : `chat ${id.slice(0, 6)}`;
 }
 
+function emptyPortal(id: string): PortalState {
+  const now = Date.now();
+  return {
+    id,
+    title: defaultTitleFor(id),
+    sessionId: null,
+    messages: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+async function updatePortal<T>(id: string, update: () => Promise<T>): Promise<T> {
+  const key = fileFor(id).toLowerCase();
+  const previous = portalUpdates.get(key) ?? Promise.resolve();
+  const next = previous.then(update, update);
+  portalUpdates.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (portalUpdates.get(key) === next) portalUpdates.delete(key);
+  }
+}
+
+function cancelTurn(file: string, reason: string) {
+  const turn = portalTurns.get(file.toLowerCase());
+  if (turn?.file === file) turn.controller.abort(new PortalConflictError(reason));
+}
+
 export async function loadPortal(
   id: string = DEFAULT_CONVO_ID,
 ): Promise<PortalState> {
-  await ensureDir();
+  return (await readPortal(id)) ?? emptyPortal(id);
+}
+
+async function readPortal(id: string): Promise<PortalState | null> {
+  const file = fileFor(id);
+  let raw: string;
   try {
-    const raw = await fs.readFile(fileFor(id), "utf8");
-    const parsed = JSON.parse(raw) as PortalState;
-    if (!parsed.title) parsed.title = defaultTitleFor(id);
-    if (!parsed.createdAt)
-      parsed.createdAt = parsed.updatedAt || Date.now();
-    return parsed;
-  } catch {
-    const now = Date.now();
-    return {
-      id,
-      title: defaultTitleFor(id),
-      sessionId: null,
-      messages: [],
-      createdAt: now,
-      updatedAt: now,
-    };
+    raw = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (id.toLowerCase() === DEFAULT_CONVO_ID && id !== DEFAULT_CONVO_ID) {
+      throw new PortalConflictError("Use lowercase main for the default conversation");
+    }
+    return null;
   }
+
+  let parsed: PortalState;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Saved portal conversation contains invalid JSON");
+  }
+  if (
+    !parsed ||
+    typeof parsed.id !== "string" ||
+    !Array.isArray(parsed.messages)
+  ) {
+    throw new Error("Saved portal conversation has an invalid shape");
+  }
+  if (fileFor(parsed.id) !== file) {
+    throw new PortalConflictError("Use the saved conversation ID exactly");
+  }
+  if (!parsed.title) parsed.title = defaultTitleFor(parsed.id);
+  if (!parsed.createdAt) parsed.createdAt = parsed.updatedAt || Date.now();
+  return parsed;
 }
 
 export async function savePortal(state: PortalState) {
   await ensureDir();
-  await fs.writeFile(fileFor(state.id), JSON.stringify(state, null, 2));
+  const file = fileFor(state.id);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, JSON.stringify(state, null, 2), { flag: "wx", mode: 0o600 });
+    await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
 }
 
 export async function listPortals(): Promise<PortalSummary[]> {
   await ensureDir();
+  const files = await fs.readdir(PORTAL_DIR);
   const entries: PortalSummary[] = [];
-  try {
-    const files = await fs.readdir(PORTAL_DIR);
-    for (const f of files) {
-      if (!f.endsWith(".json")) continue;
-      try {
-        const raw = await fs.readFile(path.join(PORTAL_DIR, f), "utf8");
-        const data = JSON.parse(raw) as PortalState;
-        const last = data.messages[data.messages.length - 1];
-        entries.push({
-          id: data.id,
-          title: data.title || defaultTitleFor(data.id),
-          messageCount: data.messages.length,
-          lastMessage: last
-            ? last.text.slice(0, 120).replace(/\s+/g, " ")
-            : "",
-          updatedAt: data.updatedAt || 0,
-        });
-      } catch {}
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const state = await readPortal(file.slice(0, -5));
+      if (state) entries.push(summarizePortal(state));
+    } catch (error) {
+      await log({
+        kind: "portal_read_failed",
+        file,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
-  } catch {}
+  }
   entries.sort((a, b) => b.updatedAt - a.updatedAt);
-  if (!entries.find((e) => e.id === DEFAULT_CONVO_ID)) {
-    const main = await loadPortal(DEFAULT_CONVO_ID);
-    await savePortal(main);
-    entries.unshift({
-      id: main.id,
-      title: main.title,
-      messageCount: 0,
-      lastMessage: "",
-      updatedAt: main.updatedAt,
+  const defaultFile = path.basename(fileFor(DEFAULT_CONVO_ID));
+  if (!files.some((file) => file.toLowerCase() === defaultFile)) {
+    const main = await updatePortal(DEFAULT_CONVO_ID, async () => {
+      const existing = await readPortal(DEFAULT_CONVO_ID);
+      if (existing) return existing;
+      const state = emptyPortal(DEFAULT_CONVO_ID);
+      await savePortal(state);
+      return state;
     });
+    entries.unshift(summarizePortal(main));
   }
   return entries;
+}
+
+function summarizePortal(state: PortalState): PortalSummary {
+  const last = state.messages.at(-1);
+  return {
+    id: state.id,
+    title: state.title,
+    messageCount: state.messages.length,
+    lastMessage: last ? last.text.slice(0, 120).replace(/\s+/g, " ") : "",
+    updatedAt: state.updatedAt || 0,
+  };
 }
 
 function makeId() {
@@ -140,36 +204,41 @@ export async function createPortal(title?: string): Promise<PortalState> {
 }
 
 export async function renamePortal(id: string, title: string) {
-  const state = await loadPortal(id);
-  state.title = title.trim() || state.title;
-  state.updatedAt = Date.now();
-  await savePortal(state);
-  return state;
+  return updatePortal(id, async () => {
+    const state = await loadPortal(id);
+    state.title = title.trim() || state.title;
+    state.updatedAt = Date.now();
+    await savePortal(state);
+    return state;
+  });
 }
 
 export async function deletePortal(id: string) {
   if (id === DEFAULT_CONVO_ID) {
     return resetPortal(DEFAULT_CONVO_ID);
   }
-  try {
-    await fs.unlink(fileFor(id));
-  } catch {}
-  return { ok: true };
+  return updatePortal(id, async () => {
+    const file = fileFor(id);
+    await readPortal(id);
+    try {
+      await fs.unlink(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    cancelTurn(file, "Conversation was deleted");
+    return { ok: true };
+  });
 }
 
 export async function resetPortal(id: string = DEFAULT_CONVO_ID) {
-  const now = Date.now();
-  const fresh: PortalState = {
-    id,
-    title: defaultTitleFor(id),
-    sessionId: null,
-    messages: [],
-    createdAt: now,
-    updatedAt: now,
-  };
-  await savePortal(fresh);
-  bus.emit({ kind: "portal_reset", convoId: id, ts: now });
-  return fresh;
+  return updatePortal(id, async () => {
+    await readPortal(id);
+    const fresh = emptyPortal(id);
+    await savePortal(fresh);
+    cancelTurn(fileFor(id), "Conversation was reset");
+    bus.emit({ kind: "portal_reset", convoId: id, ts: fresh.updatedAt });
+    return fresh;
+  });
 }
 
 export async function sendPortalMessage(
@@ -181,23 +250,37 @@ export async function sendPortalMessage(
   sessionId: string | null;
   convoId: string;
 }> {
-  const state = await loadPortal(id);
-
-  const userTs = Date.now();
-  const userMsg: PortalMsg = {
-    role: "user",
-    text,
-    ts: userTs,
-  };
-  state.messages.push(userMsg);
-  state.updatedAt = userTs;
-  if (
-    state.messages.length === 1 &&
-    (!state.title || state.title.startsWith("chat "))
-  ) {
-    state.title = text.slice(0, 60).replace(/\s+/g, " ").trim() || state.title;
+  const file = fileFor(id);
+  const key = file.toLowerCase();
+  if (portalTurns.has(key)) {
+    throw new PortalConflictError("A reply is already running for this conversation");
   }
-  await savePortal(state);
+  const controller = new AbortController();
+  portalTurns.set(key, { file, controller });
+  try {
+    return await sendPortalTurn(text, id, controller.signal);
+  } finally {
+    portalTurns.delete(key);
+  }
+}
+
+async function sendPortalTurn(text: string, id: string, signal: AbortSignal) {
+  const userTs = Date.now();
+  const sessionId = await updatePortal(id, async () => {
+    signal.throwIfAborted();
+    const state = await loadPortal(id);
+    state.messages.push({ role: "user", text, ts: userTs });
+    state.updatedAt = userTs;
+    if (
+      state.messages.length === 1 &&
+      (!state.title || state.title.startsWith("chat "))
+    ) {
+      state.title = text.slice(0, 60).replace(/\s+/g, " ").trim() || state.title;
+    }
+    await savePortal(state);
+    return state.sessionId;
+  });
+  signal.throwIfAborted();
   bus.emit({ kind: "portal_user", convoId: id, text, ts: userTs });
 
   const toolUses = new Map<string, PortalToolUse>();
@@ -207,9 +290,10 @@ export async function sendPortalMessage(
     kind: "portal_send",
     convoId: id,
     chars: text.length,
-    resume: !!state.sessionId,
+    resume: !!sessionId,
   });
 
+  signal.throwIfAborted();
   bus.emit({
     kind: "portal_assistant_start",
     convoId: id,
@@ -220,7 +304,8 @@ export async function sendPortalMessage(
   try {
     result = await runAgentTurn({
       prompt: text,
-      resumeSessionId: state.sessionId,
+      resumeSessionId: sessionId,
+      abortSignal: signal,
       onAssistantText: (chunk) => {
         assistantStreamed += chunk;
         bus.emit({
@@ -257,6 +342,7 @@ export async function sendPortalMessage(
       },
     });
   } catch (err) {
+    signal.throwIfAborted();
     const msg = err instanceof Error ? err.message : String(err);
     bus.emit({
       kind: "portal_error",
@@ -268,8 +354,6 @@ export async function sendPortalMessage(
     throw err;
   }
 
-  if (result.sessionId) state.sessionId = result.sessionId;
-
   const completedToolUses = [...toolUses.values()];
   const replyText = result.text || assistantStreamed.trim() || "(no response)";
   const assistantMsg: PortalMsg = {
@@ -278,15 +362,21 @@ export async function sendPortalMessage(
     ts: Date.now(),
     toolUses: completedToolUses.length ? completedToolUses : undefined,
   };
-  state.messages.push(assistantMsg);
-  state.updatedAt = assistantMsg.ts;
-  await savePortal(state);
+  const savedSessionId = await updatePortal(id, async () => {
+    signal.throwIfAborted();
+    const state = await loadPortal(id);
+    if (result.sessionId) state.sessionId = result.sessionId;
+    state.messages.push(assistantMsg);
+    state.updatedAt = assistantMsg.ts;
+    await savePortal(state);
+    return state.sessionId;
+  });
 
   bus.emit({
     kind: "portal_assistant_done",
     convoId: id,
     text: replyText,
-    sessionId: state.sessionId,
+    sessionId: savedSessionId,
     ts: assistantMsg.ts,
   });
 
@@ -302,7 +392,7 @@ export async function sendPortalMessage(
   return {
     reply: replyText,
     toolUses: completedToolUses,
-    sessionId: state.sessionId,
+    sessionId: savedSessionId,
     convoId: id,
   };
 }
