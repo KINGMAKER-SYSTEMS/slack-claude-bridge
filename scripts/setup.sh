@@ -82,7 +82,7 @@ SLACK_BOT_TOKEN=${bot_token}
 SLACK_BOT_USER_ID=${bot_user_id}
 ALLOWED_USER_IDS=${allowed}
 PORT=3737
-SESSIONS_FILE=./data/sessions.json
+CONTEXTS_DIR=./data/contexts
 LOG_FILE=./data/bridge.log
 SYSTEM_PROMPT_FILE=./prompts/system.md
 EOF
