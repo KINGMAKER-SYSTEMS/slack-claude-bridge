@@ -8,6 +8,7 @@ export type BridgeEvent =
   | {
       kind: "portal_tool_use";
       convoId: string;
+      toolUseId: string;
       name: string;
       input?: any;
       ts: number;
@@ -15,8 +16,9 @@ export type BridgeEvent =
   | {
       kind: "portal_tool_result";
       convoId: string;
+      toolUseId: string;
       name: string;
-      isError?: boolean;
+      isError: boolean;
       ts: number;
     }
   | {

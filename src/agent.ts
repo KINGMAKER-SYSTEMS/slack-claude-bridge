@@ -256,8 +256,8 @@ export type AgentTurnInput = {
    */
   mode?: AgentTurnMode;
   onAssistantText?: (chunk: string) => void;
-  onToolUse?: (info: { name: string; input: any }) => void;
-  onToolResult?: (info: { name: string; isError?: boolean }) => void;
+  onToolUse?: (info: { toolUseId: string; name: string; input: any }) => void;
+  onToolResult?: (info: { toolUseId: string; isError: boolean }) => void;
 };
 
 export type AgentTurnResult = {
@@ -458,7 +458,7 @@ export async function runAgentTurn(
           input.onAssistantText?.(block.text);
         }
         if (block.type === "tool_use") {
-          input.onToolUse?.({ name: block.name, input: block.input });
+          input.onToolUse?.({ toolUseId: block.id, name: block.name, input: block.input });
         }
       }
     }
@@ -467,7 +467,7 @@ export async function runAgentTurn(
       for (const block of content) {
         if (block.type === "tool_result") {
           input.onToolResult?.({
-            name: block.name || "",
+            toolUseId: block.tool_use_id,
             isError: !!block.is_error,
           });
         }

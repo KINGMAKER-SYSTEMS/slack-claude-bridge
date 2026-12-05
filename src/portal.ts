@@ -200,7 +200,7 @@ export async function sendPortalMessage(
   await savePortal(state);
   bus.emit({ kind: "portal_user", convoId: id, text, ts: userTs });
 
-  const toolUses: PortalToolUse[] = [];
+  const toolUses = new Map<string, PortalToolUse>();
   let assistantStreamed = "";
 
   await log({
@@ -229,24 +229,28 @@ export async function sendPortalMessage(
           chunk,
         });
       },
-      onToolUse: ({ name, input }) => {
+      onToolUse: ({ toolUseId, name, input }) => {
+        if (toolUses.has(toolUseId)) return;
         const tu: PortalToolUse = { name, input, ts: Date.now() };
-        toolUses.push(tu);
+        toolUses.set(toolUseId, tu);
         bus.emit({
           kind: "portal_tool_use",
           convoId: id,
+          toolUseId,
           name,
           input,
           ts: tu.ts,
         });
       },
-      onToolResult: ({ name, isError }) => {
-        const last = [...toolUses].reverse().find((t) => t.name === name);
-        if (last) last.isError = !!isError;
+      onToolResult: ({ toolUseId, isError }) => {
+        const toolUse = toolUses.get(toolUseId);
+        if (!toolUse) return;
+        toolUse.isError = isError;
         bus.emit({
           kind: "portal_tool_result",
           convoId: id,
-          name,
+          toolUseId,
+          name: toolUse.name,
           isError,
           ts: Date.now(),
         });
@@ -266,12 +270,13 @@ export async function sendPortalMessage(
 
   if (result.sessionId) state.sessionId = result.sessionId;
 
+  const completedToolUses = [...toolUses.values()];
   const replyText = result.text || assistantStreamed.trim() || "(no response)";
   const assistantMsg: PortalMsg = {
     role: "assistant",
     text: replyText,
     ts: Date.now(),
-    toolUses: toolUses.length ? toolUses : undefined,
+    toolUses: completedToolUses.length ? completedToolUses : undefined,
   };
   state.messages.push(assistantMsg);
   state.updatedAt = assistantMsg.ts;
@@ -289,14 +294,14 @@ export async function sendPortalMessage(
     kind: "portal_reply",
     convoId: id,
     chars: replyText.length,
-    toolCalls: toolUses.length,
+    toolCalls: completedToolUses.length,
     tokens: result.totalTokens,
     isError: result.isError,
   });
 
   return {
     reply: replyText,
-    toolUses,
+    toolUses: completedToolUses,
     sessionId: state.sessionId,
     convoId: id,
   };
