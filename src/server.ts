@@ -13,6 +13,7 @@ import {
   updateMessage,
 } from "./slack.js";
 import { runClaude } from "./spawn.js";
+import { SlackMentions } from "./slack-mentions.js";
 import {
   buildPrompt,
   loadContext,
@@ -335,27 +336,7 @@ app.get("/stream", async (req, reply) => {
 
 // ---- Slack events ----
 
-const inFlight = new Set<string>();
-
-// Dedup Slack event deliveries. Slack retries on missed/slow ACKs and may also
-// double-deliver. Drop anything we've already seen by event_id within a 5min window.
-const EVENT_DEDUP_TTL_MS = 5 * 60_000;
-const EVENT_DEDUP_MAX = 5000;
-const seenEventIds = new Map<string, number>();
-function pruneSeenEventIds() {
-  const cutoff = Date.now() - EVENT_DEDUP_TTL_MS;
-  for (const [id, ts] of seenEventIds) {
-    if (ts < cutoff) seenEventIds.delete(id);
-  }
-  if (seenEventIds.size > EVENT_DEDUP_MAX) {
-    const overflow = seenEventIds.size - EVENT_DEDUP_MAX;
-    let i = 0;
-    for (const id of seenEventIds.keys()) {
-      if (i++ >= overflow) break;
-      seenEventIds.delete(id);
-    }
-  }
-}
+const slackMentions = new SlackMentions();
 
 app.post("/slack/events", async (req, reply) => {
   const headers = req.headers;
@@ -390,17 +371,6 @@ app.post("/slack/events", async (req, reply) => {
     return;
   }
 
-  // Drop exact duplicate event deliveries.
-  const eventId: string | undefined = payload.event_id;
-  if (eventId) {
-    if (seenEventIds.has(eventId)) {
-      await log({ kind: "drop_duplicate", eventId });
-      return;
-    }
-    seenEventIds.set(eventId, Date.now());
-    pruneSeenEventIds();
-  }
-
   if (payload.type !== "event_callback") return;
   const event = payload.event;
   if (!event) return;
@@ -419,18 +389,37 @@ app.post("/slack/events", async (req, reply) => {
     return;
   }
 
-  const channel: string = event.channel;
-  const threadTs: string = event.thread_ts || event.ts;
+  const { channel, ts: eventTs } = event;
+  if (typeof channel !== "string" || typeof eventTs !== "string" || !channel || !eventTs) return;
+  const threadTs: string = event.thread_ts || eventTs;
   const key = threadKey(channel, threadTs);
   const inThread = !!event.thread_ts;
 
-  if (inFlight.has(key)) {
-    await log({ kind: "drop_concurrent", key });
+  // Slack can deliver the same message as app_mention and message.* with
+  // separate event IDs. The message's channel and timestamp identify both.
+  const admission = slackMentions.admit(key, threadKey(channel, eventTs));
+  if (admission === "duplicate") {
+    await log({ kind: "drop_duplicate", eventId: payload.event_id, key });
     return;
   }
-  inFlight.add(key);
+  if (admission === "busy") {
+    await log({ kind: "mention_busy", key, eventTs });
+    try {
+      await postReply(
+        channel,
+        threadTs,
+        "I’m still handling the previous request. Please mention me again after that reply.",
+      );
+    } catch (err) {
+      await log({
+        kind: "busy_notice_failed",
+        key,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
 
-  const eventTs: string = event.ts;
   let placeholderTs: string | undefined;
   let reacted = false;
   try {
@@ -608,7 +597,7 @@ app.post("/slack/events", async (req, reply) => {
       } catch {}
     }
   } finally {
-    inFlight.delete(key);
+    slackMentions.finish(key);
   }
 });
 
