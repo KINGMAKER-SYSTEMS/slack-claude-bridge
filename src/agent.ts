@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
-import type { McpStdioServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import type { McpStdioServerConfig, Query } from "@anthropic-ai/claude-agent-sdk";
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -55,7 +55,7 @@ Slack reply behavior:
 
 const SQUASH_PROMPT = `You summarize prior Slack conversation context. Output only the requested summary text — no preamble, no meta-commentary, no tool use. Just the summary.`;
 
-function buildSlackTools() {
+function buildSlackTools(signal: AbortSignal) {
   const slackReadChannel = tool(
     "slack_read_channel",
     "Read the most recent messages from a Slack channel. Returns oldest-first.",
@@ -72,7 +72,8 @@ function buildSlackTools() {
         .describe("How many recent messages to fetch. Default 50, max 200."),
     },
     async ({ channel, limit }) => {
-      const channelId = await resolveChannelId(channel);
+      const channelId = await resolveChannelId(channel, signal);
+      signal.throwIfAborted();
       const messages = await fetchChannel(channelId, limit ?? 50);
       const text = messages
         .map((m: any) => {
@@ -106,7 +107,8 @@ function buildSlackTools() {
         .describe("Slack thread timestamp (the parent message ts)"),
     },
     async ({ channel, thread_ts }) => {
-      const channelId = await resolveChannelId(channel);
+      const channelId = await resolveChannelId(channel, signal);
+      signal.throwIfAborted();
       const messages = await fetchThread(channelId, thread_ts);
       const text = messages
         .map((m: any) => {
@@ -139,7 +141,8 @@ function buildSlackTools() {
         .describe("Optional thread ts to reply inside an existing thread"),
     },
     async ({ channel, text, thread_ts }) => {
-      const channelId = await resolveChannelId(channel);
+      const channelId = await resolveChannelId(channel, signal);
+      signal.throwIfAborted();
       const ts = await postReply(channelId, thread_ts ?? null, text);
       return {
         content: [
@@ -164,7 +167,7 @@ function buildSlackTools() {
         .describe("Filter by name substring (case-insensitive)"),
     },
     async ({ name_contains }) => {
-      const channels = await listBotChannels();
+      const channels = await listBotChannels(signal);
       const filtered = name_contains
         ? channels.filter((c) =>
             c.name.toLowerCase().includes(name_contains.toLowerCase()),
@@ -194,10 +197,11 @@ function buildSlackTools() {
   ];
 }
 
-async function resolveChannelId(input: string): Promise<string> {
+async function resolveChannelId(input: string, signal: AbortSignal): Promise<string> {
+  signal.throwIfAborted();
   if (/^[CGD][A-Z0-9]+$/.test(input)) return input;
   const stripped = input.replace(/^#/, "");
-  const channels = await listBotChannels();
+  const channels = await listBotChannels(signal);
   const match = channels.find(
     (c) => c.name.toLowerCase() === stripped.toLowerCase(),
   );
@@ -210,7 +214,8 @@ let channelCache: { at: number; data: { id: string; name: string; is_private: bo
   data: [],
 };
 
-async function listBotChannels() {
+async function listBotChannels(signal: AbortSignal) {
+  signal.throwIfAborted();
   const now = Date.now();
   if (channelCache.data.length && now - channelCache.at < 60_000) {
     return channelCache.data;
@@ -218,6 +223,7 @@ async function listBotChannels() {
   const result: { id: string; name: string; is_private: boolean }[] = [];
   let cursor: string | undefined;
   do {
+    signal.throwIfAborted();
     const res: any = await slack.conversations.list({
       limit: 200,
       types: "public_channel,private_channel,mpim,im",
@@ -290,12 +296,6 @@ function buildSystemPrompt(opts?: {
       : "";
   return BASE_SYSTEM_PROMPT + suffix + liveSection + landing;
 }
-
-const slackMcp = createSdkMcpServer({
-  name: "slack",
-  version: "0.1.0",
-  tools: buildSlackTools(),
-});
 
 // ---- External MCP servers (Linear, Notion) ----
 //
@@ -416,43 +416,89 @@ const ALLOWED_TOOLS = [
 export async function runAgentTurn(
   input: AgentTurnInput,
 ): Promise<AgentTurnResult> {
+  const mode: AgentTurnMode = input.mode ?? "portal";
+  const isSquash = mode === "squash";
+  input.abortSignal?.throwIfAborted();
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(input.abortSignal?.reason);
+  input.abortSignal?.addEventListener("abort", forwardAbort, { once: true });
+  const timeout = setTimeout(
+    () => controller.abort(new Error("Agent turn timed out after 10 minutes")),
+    10 * 60_000,
+  );
+
+  let stream: Query | undefined;
+  let rejectOnAbort: (() => void) | undefined;
+  try {
+    const mcpServers = isSquash ? {} : {
+      ...externalMcp.servers,
+      slack: createSdkMcpServer({
+        name: "slack",
+        version: "0.1.0",
+        tools: buildSlackTools(controller.signal),
+      }),
+    };
+    stream = query({
+      prompt: input.prompt,
+      options: {
+        cwd: process.cwd(),
+        systemPrompt: buildSystemPrompt({
+          mode,
+          landingBrief: input.landingBrief,
+        }),
+        mcpServers,
+        allowedTools: isSquash ? [] : ALLOWED_TOOLS,
+        tools: isSquash
+          ? []
+          : ["Bash", "Read", "Glob", "Grep", "WebFetch", "WebSearch"],
+        resume: input.resumeSessionId ?? undefined,
+        abortController: controller,
+        maxTurns: 20,
+        maxBudgetUsd: 1,
+      },
+    });
+    controller.signal.throwIfAborted();
+    const aborted = new Promise<never>((_, reject) => {
+      rejectOnAbort = () => reject(controller.signal.reason);
+      controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
+    });
+    return await Promise.race([readAgentTurn(stream, input, controller.signal), aborted]);
+  } catch (error) {
+    controller.signal.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    input.abortSignal?.removeEventListener("abort", forwardAbort);
+    if (rejectOnAbort) controller.signal.removeEventListener("abort", rejectOnAbort);
+    if (controller.signal.aborted && stream) {
+      try {
+        stream.close();
+      } catch {
+        console.warn("Could not close the aborted agent query");
+      }
+    }
+  }
+}
+
+async function readAgentTurn(
+  queryResult: Query,
+  input: AgentTurnInput,
+  signal: AbortSignal,
+): Promise<AgentTurnResult> {
   let assistantText = "";
   let sessionId: string | null = input.resumeSessionId ?? null;
   let totalTokens: number | undefined;
   let isError = false;
 
-  const mode: AgentTurnMode = input.mode ?? "portal";
-  // Squash is pure summarization — don't wire in Slack tools, don't allow any
-  // tool use at all. Forces the model to just produce the summary text.
-  const isSquash = mode === "squash";
-
-  const queryResult = query({
-    prompt: input.prompt,
-    options: {
-      cwd: process.cwd(),
-      systemPrompt: buildSystemPrompt({
-        mode,
-        landingBrief: input.landingBrief,
-      }),
-      mcpServers: isSquash ? {} : { slack: slackMcp, ...externalMcp.servers },
-      allowedTools: isSquash ? [] : ALLOWED_TOOLS,
-      tools: isSquash
-        ? []
-        : ["Bash", "Read", "Glob", "Grep", "WebFetch", "WebSearch"],
-      resume: input.resumeSessionId ?? undefined,
-      abortController: input.abortSignal
-        ? wrapSignal(input.abortSignal)
-        : undefined,
-    },
-  });
-
   for await (const message of queryResult) {
+    signal.throwIfAborted();
     if (message.type === "system" && (message as any).session_id) {
       if (!sessionId) sessionId = (message as any).session_id;
     }
     if (message.type === "assistant") {
       const content = (message as any).message?.content || [];
       for (const block of content) {
+        signal.throwIfAborted();
         if (block.type === "text" && block.text) {
           assistantText += block.text;
           input.onAssistantText?.(block.text);
@@ -465,6 +511,7 @@ export async function runAgentTurn(
     if (message.type === "user") {
       const content = (message as any).message?.content || [];
       for (const block of content) {
+        signal.throwIfAborted();
         if (block.type === "tool_result") {
           input.onToolResult?.({
             toolUseId: block.tool_use_id,
@@ -475,6 +522,12 @@ export async function runAgentTurn(
     }
     if (message.type === "result") {
       const r: any = message;
+      if (r.subtype === "error_max_turns") {
+        throw new Error("Agent run reached the SDK turn limit");
+      }
+      if (r.subtype === "error_max_budget_usd") {
+        throw new Error("Agent run reached the SDK budget limit");
+      }
       if (r.session_id && !sessionId) sessionId = r.session_id;
       if (r.usage) {
         totalTokens =
@@ -489,17 +542,11 @@ export async function runAgentTurn(
     }
   }
 
+  signal.throwIfAborted();
   return {
     text: assistantText.trim(),
     sessionId,
     totalTokens,
     isError,
   };
-}
-
-function wrapSignal(signal: AbortSignal): AbortController {
-  const ctrl = new AbortController();
-  if (signal.aborted) ctrl.abort();
-  signal.addEventListener("abort", () => ctrl.abort());
-  return ctrl;
 }

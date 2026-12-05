@@ -33,7 +33,7 @@ Cloudflare Tunnel  ──→  localhost:3737  (this Node server)
 
 - No off-machine availability. If the laptop sleeps, mentions sit in Slack until the laptop wakes and the tunnel reconnects. Future move: deploy the webhook to a cloud host and have it tunnel into the local machine.
 - No streaming replies. The bot waits until Claude finishes and posts one message. Long answers feel slow.
-- No cost cap. Every mention is a fresh Claude billable session. The allowlist is the only governor.
+- Each Slack mention starts a fresh billable Claude session. The bridge gives each agent run 10 minutes and asks the SDK to limit it to 20 turns and a $1 budget.
 - Limited bot-loop detection beyond the `bot_id` field — be careful in channels with other auto-responders.
 
 ## Quick start
