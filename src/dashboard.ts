@@ -1603,12 +1603,12 @@ function handleEvent(evt) {
     }
   }
   if (evt.kind === "portal_tool_use") {
-    state.streamingTools.push({ name: evt.name, input: evt.input, isError: undefined });
+    state.streamingTools.push({ toolUseId: evt.toolUseId, name: evt.name, input: evt.input });
     renderChat();
   }
   if (evt.kind === "portal_tool_result") {
-    const last = [...state.streamingTools].reverse().find(t => t.name === evt.name && t.isError === undefined);
-    if (last) last.isError = !!evt.isError;
+    const toolUse = state.streamingTools.find(t => t.toolUseId === evt.toolUseId);
+    if (toolUse) toolUse.isError = evt.isError;
     renderChat();
   }
   if (evt.kind === "portal_assistant_done") {
