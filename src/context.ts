@@ -20,6 +20,10 @@ export type SlackMsg = {
   text?: string;
 };
 
+export function threadKey(channel: string, threadTs: string) {
+  return `${channel}:${threadTs}`;
+}
+
 function fileFor(key: string) {
   return path.join(CONTEXTS_DIR, `${key.replace(/[^a-zA-Z0-9._:-]/g, "_")}.json`);
 }

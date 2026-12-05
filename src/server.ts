@@ -12,7 +12,6 @@ import {
   removeReaction,
   updateMessage,
 } from "./slack.js";
-import { threadKey } from "./sessions.js";
 import { runClaude } from "./spawn.js";
 import {
   buildPrompt,
@@ -21,6 +20,7 @@ import {
   saveContext,
   shouldSquash,
   squash,
+  threadKey,
 } from "./context.js";
 import { log } from "./log.js";
 import { getDashboardData, renderAppHtml } from "./dashboard.js";

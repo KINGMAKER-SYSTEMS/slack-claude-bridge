@@ -64,7 +64,6 @@ src/
   context.ts                Per-thread running summary + squash (mode:"squash")
   portal.ts                 /portal web chat for the operator (mode:"portal")
   slack.ts                  Slack Web API client (postReply, fetchThread, fetchChannel)
-  sessions.ts               thread_ts ↔ session_id map, persisted at data/sessions.json
   verify.ts                 HMAC SHA256 signature check
   log.ts                    JSON-line logger to stdout + data/bridge.log
 prompts/
@@ -210,7 +209,7 @@ Override the path with `SYSTEM_PROMPT_FILE=/some/other/path.md` in `.env` if you
 Each thread/channel gets a per-key running summary instead of relying on Claude session resumption. When a mention arrives:
 
 1. `key = channel:thread_ts` (or `channel:_root` for top-level mentions).
-2. Load `data/contexts/<key>.json` — this holds a running summary of older history plus a watermark `summarizedThrough` ts.
+2. Load `<key>.json` from `CONTEXTS_DIR` (defaults to `data/contexts`). It holds the running summary and the timestamp through which messages were summarized.
 3. Pull the latest Slack messages (thread or channel, see below) and select the recent window since the watermark.
 4. Build a prompt = running summary + recent messages + the latest mention. Hand it to the Agent SDK fresh.
 5. Post the reply, increment `msgsSinceSquash`. When it crosses `CONTEXT_SQUASH_THRESHOLD`, fold the older messages into the summary (a separate "squash" Agent SDK call).
@@ -245,15 +244,22 @@ Adding a new call site? Pick a mode (or add one to `AgentTurnMode` in `src/agent
 
 ## Operations
 
+Inspect Slack context in `CONTEXTS_DIR` (defaults to `data/contexts`). For a top-level
+channel mention, use `C123:_root.json`. To clear the saved summary and watermark for
+a thread, wait for the bot to finish handling it, then move its file aside. The
+next mention starts with a fresh summary and uses the recent Slack messages.
+
+```bash
+# Inspect one thread's saved context.
+jq . 'data/contexts/C123:1234567890.000000.json'
+
+# Back up the context file and reset that thread.
+mv -i 'data/contexts/C123:1234567890.000000.json' 'data/contexts/C123:1234567890.000000.json.bak'
+```
+
 ```bash
 # tail the log (live)
 tail -f data/bridge.log | jq
-
-# inspect sessions
-cat data/sessions.json | jq
-
-# nuke a stuck thread session (forces a fresh claude session next mention)
-jq 'del(."C123:1234567890.000000")' data/sessions.json > /tmp/s.json && mv /tmp/s.json data/sessions.json
 
 # check tunnel status
 cloudflared tunnel info <tunnel-id>
